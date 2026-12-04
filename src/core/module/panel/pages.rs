@@ -2,7 +2,8 @@
 //!
 //! - sound output and input: `pactl` (works with PulseAudio and PipeWire),
 //!   every device with its own slider (click its name to make it the
-//!   default), then every app playing or recording, like a volume mixer,
+//!   default), then every app playing or recording, like a volume mixer;
+//!   output also switches Bluetooth headsets between music and mic mode,
 //! - Wi-Fi: `nmcli`, nearby networks, click to connect or disconnect,
 //! - Bluetooth: `bluetoothctl`, paired devices, click to connect or
 //!   disconnect,
@@ -342,6 +343,10 @@ fn build_audio(output: bool, settings: Option<&str>, run: Runner) -> BuiltPage {
         );
     }
 
+    if output {
+        bluetooth_modes(&mut b, run);
+    }
+
     b.section(if output {
         "Playing Audio"
     } else {
@@ -379,6 +384,69 @@ fn build_audio(output: bool, settings: Option<&str>, run: Runner) -> BuiltPage {
 
     b.settings("Sound Settings", settings);
     b.finish(kind)
+}
+
+/// Music (A2DP) and headset (mic) rows for every Bluetooth card offering both.
+fn bluetooth_modes(b: &mut PageBuilder, run: Runner) {
+    let cards: Vec<serde_json::Value> = run("pactl -f json list cards")
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| serde_json::from_str(&out).ok())
+        .unwrap_or_default();
+    for card in cards {
+        let Some(name) = json_str(&card, "name").filter(|n| n.starts_with("bluez_card.")) else {
+            continue;
+        };
+        let active = json_str(&card, "active_profile").unwrap_or("");
+        // The highest priority profile of a family is its best codec.
+        let best = |prefix: &str| {
+            card.get("profiles")?
+                .as_object()?
+                .iter()
+                .filter(|(id, p)| id.starts_with(prefix) && p["available"] != false)
+                .max_by_key(|(_, p)| p["priority"].as_u64())
+                .map(|(id, _)| id.as_str())
+        };
+        let (Some(music), Some(headset)) = (best("a2dp-sink"), best("headset-head-unit")) else {
+            continue;
+        };
+        b.section(&format!(
+            "{} Mode",
+            json_prop(&card, "device.description").unwrap_or("Bluetooth")
+        ));
+        for (icon, label, prefix, profile) in [
+            (ICON_MUSIC, "High Quality Audio", "a2dp-sink", music),
+            (
+                ICON_HEADSET,
+                "Headset (with Mic)",
+                "headset-head-unit",
+                headset,
+            ),
+        ] {
+            let checked = active.starts_with(prefix);
+            // Not `select`: that would also uncheck the output devices.
+            let click = (!checked).then(|| Click {
+                command: format!(
+                    "pactl set-card-profile {} {}",
+                    shell_quote(name),
+                    shell_quote(profile)
+                ),
+                busy_label: Some("Switching".into()),
+                ..Default::default()
+            });
+            b.push(
+                PageRow::Item {
+                    icon: icon.into(),
+                    label: label.into(),
+                    detail: None,
+                    checked,
+                },
+                RowActions {
+                    click,
+                    volume: None,
+                },
+            );
+        }
+    }
 }
 
 /// Average of a pactl `volume` object's channels, as 0.0-1.0.
@@ -1186,6 +1254,34 @@ mod tests {
         let settings = built.actions.last().unwrap().click.as_ref().unwrap();
         assert!(settings.close_panel);
         assert_eq!(settings.command, "pavucontrol");
+    }
+
+    #[test]
+    fn audio_page_switches_bluetooth_mode() {
+        let cards = r#"[{"name":"bluez_card.8C","active_profile":"headset-head-unit",
+          "properties":{"device.description":"Crusher"},
+          "profiles":{"off":{"priority":0,"available":true},
+            "a2dp-sink-sbc":{"priority":132,"available":true},
+            "a2dp-sink":{"priority":133,"available":true},
+            "headset-head-unit":{"priority":6,"available":true}}}]"#;
+        let run = |cmd: &str| -> Option<(bool, String)> {
+            Some(match cmd {
+                "pactl -f json list sinks" => (true, "[]".into()),
+                "pactl -f json list cards" => (true, cards.into()),
+                _ => (false, String::new()),
+            })
+        };
+        let built = build(PageKind::AudioOutput, None, &run);
+        // Section, "No devices" note, mode section, music, headset.
+        assert_eq!(
+            built.actions[3].click.as_ref().unwrap().command,
+            "pactl set-card-profile 'bluez_card.8C' 'a2dp-sink'"
+        );
+        assert!(built.actions[4].click.is_none());
+        assert!(matches!(
+            built.page.rows[4],
+            PageRow::Item { checked: true, .. }
+        ));
     }
 
     #[test]
